@@ -55,7 +55,6 @@ import java.util.TreeMap;
 
 public class MainActivity extends Activity implements SensorEventListener {
     private static final int REQUEST_SENSORS = 41;
-    private static final String TELEGRAM_PACKAGE = "org.telegram.messenger";
     private static final String VENDOR_STEP_SETTING = "watchStep";
     private static final String VENDOR_HEART_RATE_SETTING = "watcherLastHart";
     private static final int LOW_BATTERY_THRESHOLD = 15;
@@ -265,16 +264,6 @@ public class MainActivity extends Activity implements SensorEventListener {
 
     @Override public void onAccuracyChanged(Sensor sensor, int accuracy) { }
 
-    private void launchTelegram() {
-        Intent intent = getPackageManager().getLaunchIntentForPackage(TELEGRAM_PACKAGE);
-        if (intent == null) {
-            Toast.makeText(this, "Telegram не найден", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        startActivity(intent);
-    }
-
     private void launchCamera() {
         Intent camera = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
         if (camera.resolveActivity(getPackageManager()) != null) {
@@ -305,9 +294,8 @@ public class MainActivity extends Activity implements SensorEventListener {
         PackageManager pm = getPackageManager();
         if (saved.isEmpty()) return;
         for (String packageName : saved.split("\n")) {
-            if (pinnedPackages.size() >= MAX_HOME_SHORTCUTS - 2) break;
+            if (pinnedPackages.size() >= MAX_HOME_SHORTCUTS - 1) break;
             if (packageName.isEmpty()
-                    || packageName.equals(TELEGRAM_PACKAGE)
                     || pinnedPackages.contains(packageName)) continue;
             if (pm.getLaunchIntentForPackage(packageName) != null) pinnedPackages.add(packageName);
         }
@@ -330,12 +318,12 @@ public class MainActivity extends Activity implements SensorEventListener {
     }
 
     private void addPinnedPackage(String packageName) {
-        if (packageName.equals(TELEGRAM_PACKAGE) || isPinned(packageName)) {
+        if (isPinned(packageName)) {
             Toast.makeText(this, "Это приложение уже закреплено", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (pinnedPackages.size() + 2 >= MAX_HOME_SHORTCUTS) {
-            Toast.makeText(this, "Максимум 7 ярлыков, включая Telegram и камеру", Toast.LENGTH_SHORT).show();
+        if (pinnedPackages.size() + 1 >= MAX_HOME_SHORTCUTS) {
+            Toast.makeText(this, "Максимум 7 ярлыков, включая камеру", Toast.LENGTH_SHORT).show();
             return;
         }
         pinnedPackages.add(packageName);
@@ -373,14 +361,6 @@ public class MainActivity extends Activity implements SensorEventListener {
     private void handleShortcutTap(int index) {
         if (index == 0) {
             if (removalMode) {
-                Toast.makeText(this, "Telegram нельзя убрать с панели", Toast.LENGTH_SHORT).show();
-            } else {
-                launchTelegram();
-            }
-            return;
-        }
-        if (index == 1) {
-            if (removalMode) {
                 Toast.makeText(this, "Камеру нельзя убрать с панели", Toast.LENGTH_SHORT).show();
             } else {
                 launchCamera();
@@ -388,7 +368,9 @@ public class MainActivity extends Activity implements SensorEventListener {
             return;
         }
 
-        String packageName = pinnedPackages.get(index - 2);
+        int pinnedIndex = index - 1;
+        if (pinnedIndex < 0 || pinnedIndex >= pinnedPackages.size()) return;
+        String packageName = pinnedPackages.get(pinnedIndex);
         if (removalMode) {
             if (packageName.equals(pendingRemovalPackage)) {
                 pinnedPackages.remove(packageName);
@@ -424,7 +406,7 @@ public class MainActivity extends Activity implements SensorEventListener {
     }
 
     private void showAppDrawer(boolean addShortcutMode) {
-        if (addShortcutMode && pinnedPackages.size() + 2 >= MAX_HOME_SHORTCUTS) {
+        if (addShortcutMode && pinnedPackages.size() + 1 >= MAX_HOME_SHORTCUTS) {
             Toast.makeText(this, "На экране уже 7 ярлыков", Toast.LENGTH_SHORT).show();
             return;
         }
@@ -436,8 +418,7 @@ public class MainActivity extends Activity implements SensorEventListener {
         for (ResolveInfo info : resolved) {
             String packageName = info.activityInfo.packageName;
             if (getPackageName().equals(packageName)) continue;
-            if (addShortcutMode
-                    && (TELEGRAM_PACKAGE.equals(packageName) || pinnedPackages.contains(packageName))) continue;
+            if (addShortcutMode && pinnedPackages.contains(packageName)) continue;
             unique.putIfAbsent(packageName, info);
         }
         final ArrayList<ResolveInfo> apps = new ArrayList<>(unique.values());
@@ -653,48 +634,18 @@ public class MainActivity extends Activity implements SensorEventListener {
         }
 
         private void drawAppButtons(Canvas canvas) {
-            int shortcutCount = pinnedPackages.size() + 2;
+            int shortcutCount = pinnedPackages.size() + 1;
             float firstX = 320f - (shortcutCount - 1) * 38f;
             for (int index = 0; index < shortcutCount; index++) {
                 float centerX = firstX + index * 76f;
                 if (index == 0) {
-                    drawTelegramIcon(canvas, centerX, 425);
-                } else if (index == 1) {
                     drawCameraIcon(canvas, centerX, 425);
                 } else {
-                    drawPinnedIcon(canvas, pinnedPackages.get(index - 2), centerX, 425);
+                    drawPinnedIcon(canvas, pinnedPackages.get(index - 1), centerX, 425);
                 }
             }
             drawControlButton(canvas, 28, 425, "\u2212", removalMode);
             drawControlButton(canvas, 612, 425, "+", false);
-        }
-
-        private void drawTelegramIcon(Canvas canvas, float centerX, float centerY) {
-            paint.reset();
-            paint.setAntiAlias(true);
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(Color.rgb(0, 136, 204));
-            canvas.drawCircle(centerX, centerY, 26, paint);
-
-            // Telegram paper-plane mark.
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(Color.WHITE);
-            Path plane = new Path();
-            plane.moveTo(centerX - 14, centerY);
-            plane.lineTo(centerX + 14, centerY - 12);
-            plane.lineTo(centerX + 6, centerY + 13);
-            plane.lineTo(centerX, centerY + 5);
-            plane.lineTo(centerX - 6, centerY + 9);
-            plane.lineTo(centerX - 4, centerY + 1);
-            plane.close();
-            canvas.drawPath(plane, paint);
-            paint.setColor(Color.rgb(0, 136, 204));
-            Path fold = new Path();
-            fold.moveTo(centerX - 4, centerY + 1);
-            fold.lineTo(centerX + 10, centerY - 8);
-            fold.lineTo(centerX, centerY + 5);
-            fold.close();
-            canvas.drawPath(fold, paint);
         }
 
         private void drawCameraIcon(Canvas canvas, float centerX, float centerY) {
@@ -803,7 +754,7 @@ public class MainActivity extends Activity implements SensorEventListener {
                         showAppDrawer(true);
                         return true;
                     }
-                    int shortcutCount = pinnedPackages.size() + 2;
+                    int shortcutCount = pinnedPackages.size() + 1;
                     float firstX = 320f - (shortcutCount - 1) * 38f;
                     for (int index = 0; index < shortcutCount; index++) {
                         float shortcutX = firstX + index * 76f;

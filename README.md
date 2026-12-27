@@ -9,7 +9,7 @@
 
 - Чёрный главный экран: время, дата, шаги, последний измеренный пульс и заряд батареи.
 - Значок и статус зарядки; предупреждение о низком заряде при 15% и ниже.
-- Telegram и камера, а также до пяти дополнительных ярлыков (всего до семи).
+- Камера закреплена по умолчанию; можно добавить до шести приложений (всего до семи ярлыков), в том числе Telegram, если он установлен.
 - Свайп вверх открывает сетку установленных приложений.
 - Кнопка `+` добавляет ярлык. Кнопка `−`, затем повторное нажатие на выбранный ярлык удаляет его.
 - Пользовательские ярлыки сохраняются после перезапуска.
@@ -53,7 +53,7 @@ A minimalist 640×480 Android launcher prototype for the **Lokmat APPLLP Max** s
 
 - Black dashboard with clock, date, steps, latest heart-rate reading, and battery level.
 - Charging status and a low-battery warning at 15% or below.
-- Telegram and camera shortcuts plus up to five user-selected apps (seven total).
+- Camera is pinned by default; add up to six apps (seven shortcuts total), including Telegram if installed.
 - Swipe up to open the installed-app grid.
 - Add shortcuts with `+`; tap `−`, then tap a custom shortcut again to remove it.
 - Custom shortcuts persist across restarts.
@@ -73,3 +73,11 @@ The APK is generated at `app\build\outputs\apk\debug\app-debug.apk`. The release
 ### License
 
 [MIT](LICENSE).
+
+## Важно
+
+Проект создан с помощью ИИ. Используйте программу на свой риск. Автор не несёт ответственности за сбои, повреждение устройства, потерю данных или иной ущерб, возникший в результате установки или использования. Программа предоставляется «как есть», без каких-либо гарантий.
+
+## Disclaimer
+
+This project was created with the assistance of AI. Use it at your own risk. The author is not responsible for device malfunctions, damage, data loss, or other consequences arising from installation or use. The software is provided “as is”, without warranties.
