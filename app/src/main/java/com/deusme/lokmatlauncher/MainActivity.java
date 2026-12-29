@@ -2,8 +2,10 @@ package com.deusme.lokmatlauncher;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.Dialog;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -23,21 +25,23 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Log;
+import android.view.DragEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.Gravity;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.BaseAdapter;
+import android.widget.EditText;
 import android.widget.GridView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -48,19 +52,32 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.UUID;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
+// Dashboard, sensor readings, and the persisted app-drawer layout for the Lokmat watch.
 public class MainActivity extends Activity implements SensorEventListener {
     private static final int REQUEST_SENSORS = 41;
-    private static final String VENDOR_STEP_SETTING = "watchStep";
     private static final String VENDOR_HEART_RATE_SETTING = "watcherLastHart";
     private static final int LOW_BATTERY_THRESHOLD = 15;
     private static final int MAX_HOME_SHORTCUTS = 7;
     private static final String HOME_PREFS = "home_shortcuts";
     private static final String HOME_PACKAGES_KEY = "packages";
+    private static final String STEP_STATE_PREFS = "daily_step_state";
+    private static final String STEP_DATE_PREF = "date";
+    private static final String STEP_COUNT_PREF = "count";
+    private static final String STEP_COUNTER_PREF = "counter";
+    private static final String DRAWER_PREFS = "app_drawer";
+    private static final String DRAWER_LAYOUT_PREF = "layout";
+    private static final String DRAWER_SORT_PREF = "alphabetical";
     private final Handler handler = new Handler(Looper.getMainLooper());
     private SensorManager sensorManager;
     private Sensor stepSensor;
@@ -69,6 +86,9 @@ public class MainActivity extends Activity implements SensorEventListener {
     private DashboardView dashboard;
     private final ArrayList<String> pinnedPackages = new ArrayList<>();
     private final Map<String, Drawable> shortcutIconCache = new HashMap<>();
+    private final ArrayList<AppFolder> appFolders = new ArrayList<>();
+    private final ArrayList<String> appDrawerOrder = new ArrayList<>();
+    private boolean appDrawerAlphabetical = true;
     private boolean removalMode;
     private String pendingRemovalPackage;
     private int steps = -1;
@@ -76,13 +96,46 @@ public class MainActivity extends Activity implements SensorEventListener {
     private int batteryPercent = 100;
     private boolean batteryPluggedIn;
     private boolean batteryCharging;
-    private boolean vendorStepAvailable;
     private boolean vendorHeartRateAvailable;
-    private boolean gotCounterReading;
-    private boolean counterObservedStep;
     private float lastCounterRaw = Float.NaN;
-    private long lastCounterEventAt;
+    private String stepDateKey = "";
+    private boolean stepCounterRegistered;
     private boolean batteryReceiverRegistered;
+
+    private static final class AppFolder {
+        final String id;
+        String name;
+        final ArrayList<String> packages = new ArrayList<>();
+
+        AppFolder(String id, String name) {
+            this.id = id;
+            this.name = name;
+        }
+    }
+
+    private static final class DrawerEntry {
+        final String id;
+        final String packageName;
+        final AppFolder folder;
+
+        private DrawerEntry(String id, String packageName, AppFolder folder) {
+            this.id = id;
+            this.packageName = packageName;
+            this.folder = folder;
+        }
+
+        static DrawerEntry app(String packageName) {
+            return new DrawerEntry("app:" + packageName, packageName, null);
+        }
+
+        static DrawerEntry folder(AppFolder folder) {
+            return new DrawerEntry("folder:" + folder.id, null, folder);
+        }
+
+        boolean isFolder() {
+            return folder != null;
+        }
+    }
 
     private final Runnable clockTick = new Runnable() {
         @Override public void run() {
@@ -115,6 +168,8 @@ public class MainActivity extends Activity implements SensorEventListener {
 
         sensorManager = (SensorManager) getSystemService(SENSOR_SERVICE);
         loadPinnedPackages();
+        loadAppDrawerLayout();
+        loadStepState();
 
         dashboard = new DashboardView(this);
         setContentView(dashboard);
@@ -176,14 +231,52 @@ public class MainActivity extends Activity implements SensorEventListener {
     }
 
     private void refreshStepCount() {
-        try {
-            // Lokmat's Steps Count publishes its daily counter through this Settings.Secure key.
-            int current = Settings.Secure.getInt(getContentResolver(), VENDOR_STEP_SETTING, -1);
-            vendorStepAvailable = current >= 0;
-            if (vendorStepAvailable) steps = current;
-        } catch (SecurityException ignored) {
-            vendorStepAvailable = false;
+        String today = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+        if (!today.equals(stepDateKey)) {
+            stepDateKey = today;
+            steps = 0;
+            persistStepState();
         }
+    }
+
+    private void loadStepState() {
+        SharedPreferences state = getSharedPreferences(STEP_STATE_PREFS, MODE_PRIVATE);
+        stepDateKey = state.getString(STEP_DATE_PREF, "");
+        steps = state.getInt(STEP_COUNT_PREF, -1);
+        lastCounterRaw = state.getFloat(STEP_COUNTER_PREF, Float.NaN);
+    }
+
+    private void persistStepState() {
+        SharedPreferences.Editor editor = getSharedPreferences(STEP_STATE_PREFS, MODE_PRIVATE)
+                .edit()
+                .putString(STEP_DATE_PREF, stepDateKey)
+                .putInt(STEP_COUNT_PREF, steps);
+        if (Float.isNaN(lastCounterRaw)) {
+            editor.remove(STEP_COUNTER_PREF);
+        } else {
+            editor.putFloat(STEP_COUNTER_PREF, lastCounterRaw);
+        }
+        editor.apply();
+    }
+
+    private void updateStepsFromCounter(float raw) {
+        refreshStepCount();
+        if (Float.isNaN(lastCounterRaw)) {
+            if (steps < 0) steps = 0;
+        } else if (raw >= lastCounterRaw) {
+            steps = Math.max(0, steps) + Math.max(0, Math.round(raw - lastCounterRaw));
+        } else {
+            // The hardware counter can restart after a watch reboot; keep today's saved total.
+            steps = Math.max(0, steps) + Math.max(0, Math.round(raw));
+        }
+        lastCounterRaw = raw;
+        persistStepState();
+    }
+
+    private void addDetectedStep() {
+        refreshStepCount();
+        steps = Math.max(0, steps) + 1;
+        persistStepState();
     }
 
     private void refreshHeartRate() {
@@ -223,8 +316,11 @@ public class MainActivity extends Activity implements SensorEventListener {
                 || checkSelfPermission(Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED) {
             if (stepSensor == null) stepSensor = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER);
             if (stepDetectorSensor == null) stepDetectorSensor = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR);
-            if (stepSensor != null) sensorManager.registerListener(this, stepSensor, SensorManager.SENSOR_DELAY_NORMAL);
-            if (stepDetectorSensor != null) sensorManager.registerListener(this, stepDetectorSensor, SensorManager.SENSOR_DELAY_NORMAL);
+            stepCounterRegistered = stepSensor != null
+                    && sensorManager.registerListener(this, stepSensor, SensorManager.SENSOR_DELAY_NORMAL);
+            if (!stepCounterRegistered && stepDetectorSensor != null) {
+                sensorManager.registerListener(this, stepDetectorSensor, SensorManager.SENSOR_DELAY_NORMAL);
+            }
         }
         if (Build.VERSION.SDK_INT < 23
                 || checkSelfPermission(Manifest.permission.BODY_SENSORS) == PackageManager.PERMISSION_GRANTED) {
@@ -241,19 +337,9 @@ public class MainActivity extends Activity implements SensorEventListener {
 
     @Override public void onSensorChanged(SensorEvent event) {
         if (event.sensor.getType() == Sensor.TYPE_STEP_COUNTER && event.values.length > 0) {
-            // TYPE_STEP_COUNTER reports its current cumulative count since boot.
-            float raw = event.values[0];
-            if (!Float.isNaN(lastCounterRaw) && raw > lastCounterRaw) counterObservedStep = true;
-            lastCounterRaw = raw;
-            lastCounterEventAt = SystemClock.elapsedRealtime();
-            if (!vendorStepAvailable) steps = Math.max(0, Math.round(raw));
-            gotCounterReading = true;
-        } else if (event.sensor.getType() == Sensor.TYPE_STEP_DETECTOR
-                && !vendorStepAvailable
-                && (!gotCounterReading || !counterObservedStep)
-                && SystemClock.elapsedRealtime() - lastCounterEventAt > 1500L) {
-            // Fallback for firmware that exposes step-detection events but no counter updates.
-            steps = Math.max(0, steps) + 1;
+            updateStepsFromCounter(event.values[0]);
+        } else if (event.sensor.getType() == Sensor.TYPE_STEP_DETECTOR && !stepCounterRegistered) {
+            addDetectedStep();
         } else if (event.sensor.getType() == Sensor.TYPE_HEART_RATE && event.values.length > 0) {
             int value = Math.round(event.values[0]);
             if (!vendorHeartRateAvailable && value > 0 && value < 250) heartRate = value;
@@ -286,6 +372,19 @@ public class MainActivity extends Activity implements SensorEventListener {
             startActivity(intent);
         } catch (Exception ignored) {
             Toast.makeText(this, metricName + " недоступен", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void launchClockApp() {
+        Intent clock = getPackageManager().getLaunchIntentForPackage("com.android.deskclock");
+        if (clock == null) {
+            Toast.makeText(this, "Приложение часов не найдено", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            startActivity(clock);
+        } catch (Exception ignored) {
+            Toast.makeText(this, "Не удалось открыть часы", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -340,6 +439,189 @@ public class MainActivity extends Activity implements SensorEventListener {
             return label == null ? packageName : label.toString();
         } catch (PackageManager.NameNotFoundException ignored) {
             return packageName;
+        }
+    }
+
+    private void loadAppDrawerLayout() {
+        SharedPreferences prefs = getSharedPreferences(DRAWER_PREFS, MODE_PRIVATE);
+        appDrawerAlphabetical = prefs.getBoolean(DRAWER_SORT_PREF, true);
+        String saved = prefs.getString(DRAWER_LAYOUT_PREF, "");
+        if (saved.isEmpty()) return;
+
+        try {
+            JSONObject layout = new JSONObject(saved);
+            JSONArray order = layout.optJSONArray("order");
+            if (order != null) {
+                for (int i = 0; i < order.length(); i++) {
+                    String id = order.optString(i, "");
+                    if (!id.isEmpty() && !appDrawerOrder.contains(id)) appDrawerOrder.add(id);
+                }
+            }
+            JSONArray folders = layout.optJSONArray("folders");
+            if (folders == null) return;
+            for (int i = 0; i < folders.length(); i++) {
+                JSONObject savedFolder = folders.optJSONObject(i);
+                if (savedFolder == null) continue;
+                String id = savedFolder.optString("id", "");
+                String name = savedFolder.optString("name", "").trim();
+                if (id.isEmpty()) continue;
+                AppFolder folder = new AppFolder(id, name.isEmpty() ? "Папка" : name);
+                JSONArray packages = savedFolder.optJSONArray("packages");
+                if (packages != null) {
+                    for (int j = 0; j < packages.length(); j++) {
+                        String packageName = packages.optString(j, "");
+                        if (!packageName.isEmpty() && !folder.packages.contains(packageName)) {
+                            folder.packages.add(packageName);
+                        }
+                    }
+                }
+                appFolders.add(folder);
+            }
+        } catch (JSONException ignored) {
+            appFolders.clear();
+            appDrawerOrder.clear();
+        }
+    }
+
+    private void persistAppDrawerLayout() {
+        try {
+            JSONObject layout = new JSONObject();
+            JSONArray order = new JSONArray();
+            for (String id : appDrawerOrder) order.put(id);
+            layout.put("order", order);
+
+            JSONArray folders = new JSONArray();
+            for (AppFolder folder : appFolders) {
+                JSONObject item = new JSONObject();
+                item.put("id", folder.id);
+                item.put("name", folder.name);
+                JSONArray packages = new JSONArray();
+                for (String packageName : folder.packages) packages.put(packageName);
+                item.put("packages", packages);
+                folders.put(item);
+            }
+            layout.put("folders", folders);
+            getSharedPreferences(DRAWER_PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(DRAWER_SORT_PREF, appDrawerAlphabetical)
+                    .putString(DRAWER_LAYOUT_PREF, layout.toString())
+                    .apply();
+        } catch (JSONException ignored) {
+            Toast.makeText(this, "Не удалось сохранить порядок приложений", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private AppFolder findFolder(String folderId) {
+        for (AppFolder folder : appFolders) {
+            if (folder.id.equals(folderId)) return folder;
+        }
+        return null;
+    }
+
+    private AppFolder findPackageFolder(String packageName) {
+        for (AppFolder folder : appFolders) {
+            if (folder.packages.contains(packageName)) return folder;
+        }
+        return null;
+    }
+
+    private void removeFromPackageFolder(String packageName) {
+        for (int i = appFolders.size() - 1; i >= 0; i--) {
+            AppFolder folder = appFolders.get(i);
+            folder.packages.remove(packageName);
+            if (folder.packages.size() < 2) {
+                appFolders.remove(i);
+                appDrawerOrder.remove("folder:" + folder.id);
+                if (!folder.packages.isEmpty()) {
+                    String remaining = folder.packages.get(0);
+                    String rootId = "app:" + remaining;
+                    if (!appDrawerOrder.contains(rootId)) appDrawerOrder.add(rootId);
+                }
+            }
+        }
+    }
+
+    private void normalizeDrawerLayout(Set<String> installedPackages) {
+        Set<String> seen = new HashSet<>();
+        for (int i = appFolders.size() - 1; i >= 0; i--) {
+            AppFolder folder = appFolders.get(i);
+            for (int j = folder.packages.size() - 1; j >= 0; j--) {
+                String packageName = folder.packages.get(j);
+                if (!installedPackages.contains(packageName) || !seen.add(packageName)) {
+                    folder.packages.remove(j);
+                }
+            }
+            if (folder.packages.size() < 2) {
+                appFolders.remove(i);
+                appDrawerOrder.remove("folder:" + folder.id);
+                if (!folder.packages.isEmpty()) {
+                    String packageName = folder.packages.get(0);
+                    seen.remove(packageName);
+                    String id = "app:" + packageName;
+                    if (!appDrawerOrder.contains(id)) appDrawerOrder.add(id);
+                }
+            }
+        }
+        seen.clear();
+        for (AppFolder folder : appFolders) seen.addAll(folder.packages);
+        appDrawerOrder.removeIf(id -> {
+            if (id.startsWith("app:")) return !installedPackages.contains(id.substring(4)) || seen.contains(id.substring(4));
+            if (id.startsWith("folder:")) return findFolder(id.substring(7)) == null;
+            return true;
+        });
+        ArrayList<String> newPackages = new ArrayList<>();
+        for (String packageName : installedPackages) {
+            if (!seen.contains(packageName) && !appDrawerOrder.contains("app:" + packageName)) {
+                newPackages.add(packageName);
+            }
+        }
+        newPackages.sort((left, right) -> String.CASE_INSENSITIVE_ORDER.compare(appLabel(left), appLabel(right)));
+        for (String packageName : newPackages) appDrawerOrder.add("app:" + packageName);
+        for (AppFolder folder : appFolders) {
+            String id = "folder:" + folder.id;
+            if (!appDrawerOrder.contains(id)) appDrawerOrder.add(id);
+        }
+    }
+
+    private ArrayList<DrawerEntry> buildDrawerEntries(
+            Map<String, ResolveInfo> appsByPackage, String folderId) {
+        ArrayList<DrawerEntry> entries = new ArrayList<>();
+        if (folderId != null) {
+            AppFolder folder = findFolder(folderId);
+            if (folder != null) {
+                for (String packageName : folder.packages) {
+                    if (appsByPackage.containsKey(packageName)) entries.add(DrawerEntry.app(packageName));
+                }
+            }
+        } else {
+            Set<String> inFolders = new HashSet<>();
+            for (AppFolder folder : appFolders) inFolders.addAll(folder.packages);
+            for (String id : appDrawerOrder) {
+                if (id.startsWith("app:")) {
+                    String packageName = id.substring(4);
+                    if (appsByPackage.containsKey(packageName) && !inFolders.contains(packageName)) {
+                        entries.add(DrawerEntry.app(packageName));
+                    }
+                } else if (id.startsWith("folder:")) {
+                    AppFolder folder = findFolder(id.substring(7));
+                    if (folder != null && !folder.packages.isEmpty()) entries.add(DrawerEntry.folder(folder));
+                }
+            }
+        }
+        if (appDrawerAlphabetical) {
+            PackageManager pm = getPackageManager();
+            entries.sort((left, right) -> String.CASE_INSENSITIVE_ORDER.compare(
+                    drawerEntryLabel(left, pm), drawerEntryLabel(right, pm)));
+        }
+        return entries;
+    }
+
+    private String drawerEntryLabel(DrawerEntry entry, PackageManager pm) {
+        if (entry.isFolder()) return entry.folder.name;
+        try {
+            CharSequence label = pm.getApplicationLabel(pm.getApplicationInfo(entry.packageName, 0));
+            return label == null ? entry.packageName : label.toString();
+        } catch (PackageManager.NameNotFoundException ignored) {
+            return entry.packageName;
         }
     }
 
@@ -405,6 +687,111 @@ public class MainActivity extends Activity implements SensorEventListener {
         showAppDrawer(false);
     }
 
+    private void showDrawerEntryActions(DrawerEntry entry, Dialog appDrawer, ResolveInfo appInfo, boolean allowMove) {
+        PackageManager pm = getPackageManager();
+        if (entry.isFolder()) {
+            AppFolder folder = entry.folder;
+            new AlertDialog.Builder(this)
+                    .setTitle(folder.name)
+                    .setItems(new String[] {"Переименовать", "Переместить", "Расформировать папку"}, (menu, action) -> {
+                        if (action == 0) {
+                            renameFolder(folder, () -> {
+                                handler.post(() -> {
+                                    appDrawer.dismiss();
+                                    showAppDrawer(false);
+                                });
+                            });
+                        } else if (action == 1) {
+                            beginDrawerMove(entry.id);
+                        } else if (action == 2) {
+                            dissolveFolder(folder);
+                            handler.post(() -> {
+                                appDrawer.dismiss();
+                                showAppDrawer(false);
+                            });
+                        }
+                    })
+                    .setNegativeButton("Отмена", null)
+                    .show();
+            return;
+        }
+
+        String packageName = entry.packageName;
+        String appName = drawerEntryLabel(entry, pm);
+        String[] actions = allowMove
+                ? new String[] {"Открыть", "Сведения о приложении", "Удалить с устройства", "Переместить"}
+                : new String[] {"Открыть", "Сведения о приложении", "Удалить с устройства"};
+        new AlertDialog.Builder(this)
+                .setTitle(appName)
+                .setItems(actions, (menu, action) -> {
+                    if (allowMove && action == 3) {
+                        beginDrawerMove(entry.id);
+                        return;
+                    }
+                    Intent intent;
+                    if (action == 0) {
+                        intent = pm.getLaunchIntentForPackage(packageName);
+                        if (intent == null && appInfo != null) {
+                            intent = new Intent(Intent.ACTION_MAIN)
+                                    .addCategory(Intent.CATEGORY_LAUNCHER)
+                                    .setComponent(new ComponentName(packageName, appInfo.activityInfo.name));
+                        }
+                    } else if (action == 1) {
+                        intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", packageName, null));
+                    } else {
+                        intent = new Intent(Intent.ACTION_DELETE,
+                                Uri.fromParts("package", packageName, null));
+                    }
+                    appDrawer.dismiss();
+                    try {
+                        startActivity(intent);
+                    } catch (Exception ignored) {
+                        Toast.makeText(this, "Не удалось выполнить действие", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void beginDrawerMove(String entryId) {
+        pendingDrawerMoveId = entryId;
+        Toast.makeText(this, "Зажмите элемент: в центр приложения — папка, к краю — сортировка",
+                Toast.LENGTH_LONG).show();
+    }
+
+    private String pendingDrawerMoveId;
+
+    private void renameFolder(AppFolder folder, Runnable afterSave) {
+        EditText nameInput = new EditText(this);
+        nameInput.setSingleLine(true);
+        nameInput.setText(folder.name);
+        nameInput.setSelection(nameInput.length());
+        new AlertDialog.Builder(this)
+                .setTitle("Название папки")
+                .setView(nameInput)
+                .setPositiveButton("Сохранить", (dialog, which) -> {
+                    String name = nameInput.getText().toString().trim();
+                    if (!name.isEmpty()) {
+                        folder.name = name;
+                        persistAppDrawerLayout();
+                    }
+                    afterSave.run();
+                })
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void dissolveFolder(AppFolder folder) {
+        appFolders.remove(folder);
+        appDrawerOrder.remove("folder:" + folder.id);
+        for (String packageName : folder.packages) {
+            String id = "app:" + packageName;
+            if (!appDrawerOrder.contains(id)) appDrawerOrder.add(id);
+        }
+        persistAppDrawerLayout();
+    }
+
     private void showAppDrawer(boolean addShortcutMode) {
         if (addShortcutMode && pinnedPackages.size() + 1 >= MAX_HOME_SHORTCUTS) {
             Toast.makeText(this, "На экране уже 7 ярлыков", Toast.LENGTH_SHORT).show();
@@ -414,17 +801,18 @@ public class MainActivity extends Activity implements SensorEventListener {
         query.addCategory(Intent.CATEGORY_LAUNCHER);
         PackageManager pm = getPackageManager();
         List<ResolveInfo> resolved = pm.queryIntentActivities(query, 0);
-        Map<String, ResolveInfo> unique = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        Map<String, ResolveInfo> appsByPackage = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         for (ResolveInfo info : resolved) {
             String packageName = info.activityInfo.packageName;
-            if (getPackageName().equals(packageName)) continue;
+            if (addShortcutMode && getPackageName().equals(packageName)) continue;
             if (addShortcutMode && pinnedPackages.contains(packageName)) continue;
-            unique.putIfAbsent(packageName, info);
+            appsByPackage.putIfAbsent(packageName, info);
         }
-        final ArrayList<ResolveInfo> apps = new ArrayList<>(unique.values());
-        if (apps.isEmpty()) return;
-        apps.sort((left, right) -> String.CASE_INSENSITIVE_ORDER.compare(
-                String.valueOf(left.loadLabel(pm)), String.valueOf(right.loadLabel(pm))));
+        if (appsByPackage.isEmpty()) return;
+        if (!addShortcutMode) {
+            normalizeDrawerLayout(appsByPackage.keySet());
+            persistAppDrawerLayout();
+        }
 
         Dialog dialog = new Dialog(this);
         LinearLayout content = new LinearLayout(this);
@@ -433,20 +821,26 @@ public class MainActivity extends Activity implements SensorEventListener {
 
         LinearLayout header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(18), 0, dp(12), 0);
+        header.setPadding(dp(10), 0, dp(8), 0);
         TextView title = new TextView(this);
-        title.setText(addShortcutMode ? "ДОБАВИТЬ НА ЭКРАН" : "\u041F\u0420\u0418\u041B\u041E\u0416\u0415\u041D\u0418\u042F");
+        title.setText(addShortcutMode ? "ДОБАВИТЬ НА ЭКРАН" : "ПРИЛОЖЕНИЯ");
         title.setTextColor(Color.rgb(145, 155, 165));
         title.setTextSize(12);
         title.setLetterSpacing(0.12f);
         header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
+
+        TextView sortOrBack = new TextView(this);
+        sortOrBack.setTextColor(Color.WHITE);
+        sortOrBack.setTextSize(11);
+        sortOrBack.setGravity(Gravity.CENTER);
+        header.addView(sortOrBack, new LinearLayout.LayoutParams(dp(92), ViewGroup.LayoutParams.MATCH_PARENT));
+
         TextView close = new TextView(this);
         close.setText("\u00D7");
         close.setTextColor(Color.WHITE);
         close.setTextSize(28);
         close.setGravity(Gravity.CENTER);
-        header.addView(close, new LinearLayout.LayoutParams(dp(42), ViewGroup.LayoutParams.MATCH_PARENT));
-        close.setOnClickListener(v -> dialog.dismiss());
+        header.addView(close, new LinearLayout.LayoutParams(dp(38), ViewGroup.LayoutParams.MATCH_PARENT));
         content.addView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
 
         GridView grid = new GridView(this);
@@ -457,60 +851,182 @@ public class MainActivity extends Activity implements SensorEventListener {
         grid.setPadding(dp(10), dp(6), dp(10), dp(10));
         grid.setSelector(android.R.color.transparent);
         grid.setBackgroundColor(Color.BLACK);
-        grid.setAdapter(new BaseAdapter() {
-            @Override public int getCount() { return apps.size(); }
-            @Override public Object getItem(int position) { return apps.get(position); }
+
+        String[] currentFolderId = {null};
+        ArrayList<DrawerEntry> entries = new ArrayList<>();
+        Runnable[] refreshHolder = {null};
+        BaseAdapter adapter = new BaseAdapter() {
+            @Override public int getCount() { return entries.size(); }
+            @Override public Object getItem(int position) { return entries.get(position); }
             @Override public long getItemId(int position) { return position; }
 
             @Override public View getView(int position, View recycled, ViewGroup parent) {
+                DrawerEntry entry = entries.get(position);
                 LinearLayout cell = new LinearLayout(MainActivity.this);
                 cell.setOrientation(LinearLayout.VERTICAL);
                 cell.setGravity(Gravity.CENTER);
                 cell.setPadding(dp(3), dp(6), dp(3), dp(4));
-                ResolveInfo info = apps.get(position);
+                cell.setBackgroundColor(entry.id.equals(pendingDrawerMoveId)
+                        ? Color.rgb(28, 54, 72) : Color.TRANSPARENT);
 
-                ImageView icon = new ImageView(MainActivity.this);
-                icon.setImageDrawable(info.loadIcon(pm));
-                icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                cell.addView(icon, new LinearLayout.LayoutParams(dp(42), dp(42)));
+                if (entry.isFolder()) {
+                    TextView folderIcon = new TextView(MainActivity.this);
+                    folderIcon.setText("📁");
+                    folderIcon.setTextColor(Color.rgb(160, 205, 230));
+                    folderIcon.setTextSize(34);
+                    folderIcon.setGravity(Gravity.CENTER);
+                    cell.addView(folderIcon, new LinearLayout.LayoutParams(dp(46), dp(46)));
+                } else {
+                    ResolveInfo info = appsByPackage.get(entry.packageName);
+                    ImageView icon = new ImageView(MainActivity.this);
+                    if (info != null) icon.setImageDrawable(info.loadIcon(pm));
+                    icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    cell.addView(icon, new LinearLayout.LayoutParams(dp(42), dp(42)));
+                }
 
                 TextView label = new TextView(MainActivity.this);
-                CharSequence name = info.loadLabel(pm);
-                label.setText(name == null ? info.activityInfo.packageName : name);
+                String text = drawerEntryLabel(entry, pm);
+                if (entry.isFolder()) text += " (" + entry.folder.packages.size() + ")";
+                label.setText(text);
                 label.setTextColor(Color.WHITE);
                 label.setTextSize(10);
                 label.setGravity(Gravity.CENTER);
                 label.setMaxLines(2);
-                cell.addView(label, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)));
+                cell.addView(label, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(30)));
+                cell.setOnDragListener((targetView, event) -> {
+                    if (event.getAction() == DragEvent.ACTION_DRAG_STARTED) {
+                        return event.getLocalState() instanceof String;
+                    }
+                    if (event.getAction() == DragEvent.ACTION_DROP) {
+                        float yFraction = event.getY() / Math.max(1f, targetView.getHeight());
+                        boolean centerDrop = yFraction >= 0.3f && yFraction <= 0.7f;
+                        handleDrawerDrop(String.valueOf(event.getLocalState()), entry,
+                                currentFolderId[0], centerDrop, yFraction > 0.5f);
+                        if (refreshHolder[0] != null) refreshHolder[0].run();
+                        return true;
+                    }
+                    return event.getAction() == DragEvent.ACTION_DRAG_LOCATION
+                            || event.getAction() == DragEvent.ACTION_DRAG_ENTERED
+                            || event.getAction() == DragEvent.ACTION_DRAG_EXITED
+                            || event.getAction() == DragEvent.ACTION_DRAG_ENDED;
+                });
                 return cell;
             }
+        };
+        grid.setAdapter(adapter);
+
+        Runnable refresh = () -> {
+            if (currentFolderId[0] != null) {
+                AppFolder folder = findFolder(currentFolderId[0]);
+                if (folder == null) currentFolderId[0] = null;
+                else title.setText(folder.name.toUpperCase(Locale.getDefault()));
+            }
+            if (currentFolderId[0] == null) title.setText("ПРИЛОЖЕНИЯ");
+            sortOrBack.setText(addShortcutMode ? ""
+                    : currentFolderId[0] == null
+                            ? (appDrawerAlphabetical ? "СОРТ: А–Я" : "СОРТ: ВРУЧН.")
+                            : "← НАЗАД");
+            entries.clear();
+            entries.addAll(addShortcutMode
+                    ? buildShortcutEntries(appsByPackage)
+                    : buildDrawerEntries(appsByPackage, currentFolderId[0]));
+            adapter.notifyDataSetChanged();
+        };
+        refreshHolder[0] = refresh;
+        refresh.run();
+
+        close.setOnClickListener(v -> {
+            pendingDrawerMoveId = null;
+            dialog.dismiss();
+        });
+        sortOrBack.setOnClickListener(v -> {
+            if (currentFolderId[0] != null) {
+                currentFolderId[0] = null;
+            } else if (!addShortcutMode) {
+                appDrawerAlphabetical = !appDrawerAlphabetical;
+                persistAppDrawerLayout();
+                Toast.makeText(this, appDrawerAlphabetical ? "Сортировка: А–Я" : "Сортировка: вручную",
+                        Toast.LENGTH_SHORT).show();
+            }
+            refresh.run();
+        });
+        header.setOnDragListener((view, event) -> {
+            if (event.getAction() == DragEvent.ACTION_DRAG_STARTED) return event.getLocalState() instanceof String;
+            if (event.getAction() == DragEvent.ACTION_DROP && currentFolderId[0] != null) {
+                String sourceId = String.valueOf(event.getLocalState());
+                if (sourceId.startsWith("app:")) {
+                    movePackageToRoot(sourceId.substring(4));
+                    currentFolderId[0] = null;
+                    refresh.run();
+                    return true;
+                }
+            }
+            return event.getAction() == DragEvent.ACTION_DRAG_LOCATION
+                    || event.getAction() == DragEvent.ACTION_DRAG_ENTERED
+                    || event.getAction() == DragEvent.ACTION_DRAG_EXITED
+                    || event.getAction() == DragEvent.ACTION_DRAG_ENDED;
         });
         grid.setOnItemClickListener((parent, view, position, id) -> {
-            ResolveInfo info = apps.get(position);
-            String packageName = info.activityInfo.packageName;
+            DrawerEntry target = entries.get(position);
             if (addShortcutMode) {
-                addPinnedPackage(packageName);
-                dialog.dismiss();
-                return;
+                if (!target.isFolder()) {
+                    addPinnedPackage(target.packageName);
+                    dialog.dismiss();
+                }
+            } else if (target.isFolder()) {
+                currentFolderId[0] = target.folder.id;
+                pendingDrawerMoveId = null;
+                refresh.run();
+            } else {
+                launchDrawerApp(target.packageName, appsByPackage.get(target.packageName), dialog);
             }
-            Intent launch = pm.getLaunchIntentForPackage(packageName);
-            if (launch == null) {
-                launch = new Intent(Intent.ACTION_MAIN)
-                        .addCategory(Intent.CATEGORY_LAUNCHER)
-                        .setComponent(new ComponentName(packageName, info.activityInfo.name));
+        });
+        grid.setOnItemLongClickListener((parent, view, position, id) -> {
+            DrawerEntry target = entries.get(position);
+            if (target.id.equals(pendingDrawerMoveId)) {
+                ClipData data = ClipData.newPlainText("drawer-entry", target.id);
+                pendingDrawerMoveId = null;
+                view.startDragAndDrop(data, new View.DragShadowBuilder(view), target.id, 0);
+                adapter.notifyDataSetChanged();
+                return true;
             }
-            try {
-                startActivity(launch);
-                dialog.dismiss();
-            } catch (Exception ignored) {
-                Toast.makeText(this, "Не удалось открыть приложение", Toast.LENGTH_SHORT).show();
+            showDrawerEntryActions(target, dialog,
+                    target.isFolder() ? null : appsByPackage.get(target.packageName), !addShortcutMode);
+            return true;
+        });
+        grid.setOnDragListener((view, event) -> {
+            if (event.getAction() == DragEvent.ACTION_DRAG_STARTED) return event.getLocalState() instanceof String;
+            if (event.getAction() == DragEvent.ACTION_DROP) {
+                int position = grid.pointToPosition(Math.round(event.getX()), Math.round(event.getY()));
+                String sourceId = String.valueOf(event.getLocalState());
+                if (position >= 0 && position < entries.size()) {
+                    View targetView = grid.getChildAt(position - grid.getFirstVisiblePosition());
+                    float yFraction = targetView == null ? 0.5f
+                            : (event.getY() - targetView.getTop()) / Math.max(1f, targetView.getHeight());
+                    boolean centerDrop = yFraction >= 0.3f && yFraction <= 0.7f;
+                    handleDrawerDrop(sourceId, entries.get(position), currentFolderId[0],
+                            centerDrop, yFraction > 0.5f);
+                } else if (currentFolderId[0] != null && sourceId.startsWith("app:")) {
+                    movePackageToRoot(sourceId.substring(4));
+                    currentFolderId[0] = null;
+                } else if (currentFolderId[0] == null) {
+                    moveRootEntryToEnd(sourceId);
+                }
+                refresh.run();
+                return true;
             }
+            return event.getAction() == DragEvent.ACTION_DRAG_LOCATION
+                    || event.getAction() == DragEvent.ACTION_DRAG_ENTERED
+                    || event.getAction() == DragEvent.ACTION_DRAG_EXITED
+                    || event.getAction() == DragEvent.ACTION_DRAG_ENDED;
         });
         content.addView(grid, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
         dialog.setContentView(content);
         dialog.setCancelable(true);
+        dialog.setOnDismissListener(ignored -> pendingDrawerMoveId = null);
         dialog.setOnShowListener(ignored -> {
             if (dialog.getWindow() != null) {
                 dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.BLACK));
@@ -525,6 +1041,150 @@ public class MainActivity extends Activity implements SensorEventListener {
         if (dialog.getWindow() != null) {
             dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.BLACK));
             dialog.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        }
+    }
+
+    private ArrayList<DrawerEntry> buildShortcutEntries(Map<String, ResolveInfo> appsByPackage) {
+        ArrayList<DrawerEntry> entries = new ArrayList<>();
+        for (String packageName : appsByPackage.keySet()) {
+            if (!getPackageName().equals(packageName) && !pinnedPackages.contains(packageName)) {
+                entries.add(DrawerEntry.app(packageName));
+            }
+        }
+        PackageManager pm = getPackageManager();
+        entries.sort((left, right) -> String.CASE_INSENSITIVE_ORDER.compare(
+                drawerEntryLabel(left, pm), drawerEntryLabel(right, pm)));
+        return entries;
+    }
+
+    private void launchDrawerApp(String packageName, ResolveInfo info, Dialog drawer) {
+        Intent launch = getPackageManager().getLaunchIntentForPackage(packageName);
+        if (launch == null && info != null) {
+            launch = new Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setComponent(new ComponentName(packageName, info.activityInfo.name));
+        }
+        if (launch == null) {
+            Toast.makeText(this, "Приложение недоступно", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            startActivity(launch);
+            drawer.dismiss();
+        } catch (Exception ignored) {
+            Toast.makeText(this, "Не удалось открыть приложение", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void movePackageToRoot(String packageName) {
+        removeFromPackageFolder(packageName);
+        String id = "app:" + packageName;
+        appDrawerOrder.remove(id);
+        appDrawerOrder.add(id);
+        appDrawerAlphabetical = false;
+        persistAppDrawerLayout();
+    }
+
+    private void moveRootEntryToEnd(String entryId) {
+        if (!entryId.startsWith("app:") && !entryId.startsWith("folder:")) return;
+        if (!appDrawerOrder.remove(entryId)) return;
+        appDrawerOrder.add(entryId);
+        appDrawerAlphabetical = false;
+        persistAppDrawerLayout();
+    }
+
+    private void moveRootEntryBefore(String sourceId, String targetId) {
+        if (sourceId.equals(targetId)) return;
+        appDrawerOrder.remove(sourceId);
+        int targetIndex = appDrawerOrder.indexOf(targetId);
+        if (targetIndex < 0) appDrawerOrder.add(sourceId);
+        else appDrawerOrder.add(targetIndex, sourceId);
+        appDrawerAlphabetical = false;
+        persistAppDrawerLayout();
+    }
+
+    private void moveRootEntryAfter(String sourceId, String targetId) {
+        if (sourceId.equals(targetId)) return;
+        appDrawerOrder.remove(sourceId);
+        int targetIndex = appDrawerOrder.indexOf(targetId);
+        if (targetIndex < 0) appDrawerOrder.add(sourceId);
+        else appDrawerOrder.add(targetIndex + 1, sourceId);
+        appDrawerAlphabetical = false;
+        persistAppDrawerLayout();
+    }
+
+    private void createFolderFromApps(String firstPackage, String secondPackage) {
+        int firstIndex = appDrawerOrder.indexOf("app:" + firstPackage);
+        int secondIndex = appDrawerOrder.indexOf("app:" + secondPackage);
+        removeFromPackageFolder(firstPackage);
+        removeFromPackageFolder(secondPackage);
+
+        appDrawerOrder.remove("app:" + firstPackage);
+        appDrawerOrder.remove("app:" + secondPackage);
+        AppFolder folder = new AppFolder(UUID.randomUUID().toString(), "Новая папка");
+        folder.packages.add(firstPackage);
+        folder.packages.add(secondPackage);
+        appFolders.add(folder);
+        int insertAt = Math.max(0, Math.min(firstIndex < 0 ? secondIndex : firstIndex, appDrawerOrder.size()));
+        appDrawerOrder.add(insertAt, "folder:" + folder.id);
+        appDrawerAlphabetical = false;
+        persistAppDrawerLayout();
+    }
+
+    private void handleDrawerDrop(
+            String sourceId, DrawerEntry target, String currentFolderId,
+            boolean centerDrop, boolean insertAfter) {
+        if (sourceId == null || target == null || sourceId.equals(target.id)) return;
+        boolean sourceIsFolder = sourceId.startsWith("folder:");
+        boolean sourceIsApp = sourceId.startsWith("app:");
+        if (!sourceIsFolder && !sourceIsApp) return;
+
+        if (sourceIsFolder) {
+            AppFolder sourceFolder = findFolder(sourceId.substring(7));
+            if (sourceFolder == null) return;
+            if (target.isFolder()) {
+                AppFolder targetFolder = target.folder;
+                if (sourceFolder == targetFolder) return;
+                for (String packageName : sourceFolder.packages) {
+                    if (!targetFolder.packages.contains(packageName)) targetFolder.packages.add(packageName);
+                }
+                appFolders.remove(sourceFolder);
+                appDrawerOrder.remove("folder:" + sourceFolder.id);
+                appDrawerAlphabetical = false;
+                persistAppDrawerLayout();
+            } else if (currentFolderId == null) {
+                if (insertAfter) moveRootEntryAfter(sourceId, target.id);
+                else moveRootEntryBefore(sourceId, target.id);
+            }
+            return;
+        }
+
+        String sourcePackage = sourceId.substring(4);
+        if (target.isFolder()) {
+            if (findPackageFolder(sourcePackage) == target.folder) return;
+            removeFromPackageFolder(sourcePackage);
+            target.folder.packages.add(sourcePackage);
+            appDrawerOrder.remove(sourceId);
+            appDrawerAlphabetical = false;
+            persistAppDrawerLayout();
+            return;
+        }
+
+        String targetPackage = target.packageName;
+        if (sourcePackage.equals(targetPackage)) return;
+        AppFolder sourceParent = findPackageFolder(sourcePackage);
+        AppFolder targetParent = findPackageFolder(targetPackage);
+        if (sourceParent != null && sourceParent == targetParent) {
+            sourceParent.packages.remove(sourcePackage);
+            int targetIndex = sourceParent.packages.indexOf(targetPackage);
+            sourceParent.packages.add(Math.max(0, targetIndex + (insertAfter ? 1 : 0)), sourcePackage);
+            appDrawerAlphabetical = false;
+            persistAppDrawerLayout();
+        } else if (sourceParent == null && targetParent == null && !centerDrop) {
+            if (insertAfter) moveRootEntryAfter(sourceId, target.id);
+            else moveRootEntryBefore(sourceId, target.id);
+        } else {
+            createFolderFromApps(sourcePackage, targetPackage);
         }
     }
 
@@ -741,6 +1401,10 @@ public class MainActivity extends Activity implements SensorEventListener {
                     return true;
                 }
                 if (Math.hypot(dx, dy) < 35) {
+                    if (x > 170 && x < 470 && y > 86 && y < 158) {
+                        launchClockApp();
+                        return true;
+                    }
                     if (Math.hypot(x - 28, y - 425) < 30) {
                         toggleRemovalMode();
                         return true;

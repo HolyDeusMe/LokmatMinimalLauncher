@@ -8,13 +8,16 @@
 ## Возможности
 
 - Чёрный главный экран: время, дата, шаги, последний измеренный пульс и заряд батареи.
+- Нажатие на время открывает приложение часов.
 - Значок и статус зарядки; предупреждение о низком заряде при 15% и ниже.
 - Камера закреплена по умолчанию; можно добавить до шести приложений (всего до семи ярлыков), в том числе Telegram, если он установлен.
 - Свайп вверх открывает сетку установленных приложений.
+- Список приложений можно переключать между сортировкой по алфавиту и ручным порядком; приложения объединяются в переименовываемые папки перетаскиванием.
+- Долгое нажатие открывает действия; «Переместить» включает перенос приложения или папки перетаскиванием.
 - Кнопка `+` добавляет ярлык. Кнопка `−`, затем повторное нажатие на выбранный ярлык удаляет его.
 - Пользовательские ярлыки сохраняются после перезапуска.
 
-Шаги и последнее значение пульса лаунчер читает из системных настроек, которые публикуют штатные приложения часов (`Settings.Secure`: `watchStep` и `watcherLastHart`). Это особенность прошивки Lokmat; на других устройствах или прошивках данные могут быть недоступны. Штатное приложение `com.hebs.mywatch3` лаунчер не изменяет и не заменяет.
+Шаги лаунчер считает по системному датчику шагомера, сохраняет дневной результат и сбрасывает его при смене даты. Последнее значение пульса читает из `Settings.Secure` (`watcherLastHart`). Эти источники зависят от прошивки Lokmat; на других устройствах или прошивках данные могут быть недоступны. Штатное приложение `com.hebs.mywatch3` лаунчер не изменяет и не заменяет.
 
 ## Установка APK
 
@@ -52,13 +55,16 @@ A minimalist 640×480 Android launcher prototype for the **Lokmat APPLLP Max** s
 ### Features
 
 - Black dashboard with clock, date, steps, latest heart-rate reading, and battery level.
+- Tap the time to open Clock.
 - Charging status and a low-battery warning at 15% or below.
 - Camera is pinned by default; add up to six apps (seven shortcuts total), including Telegram if installed.
 - Swipe up to open the installed-app grid.
+- Switch the app drawer between alphabetical and manual order; create named folders by dragging apps together.
+- Long-press an item for actions; choose “Move” to drag an app or folder.
 - Add shortcuts with `+`; tap `−`, then tap a custom shortcut again to remove it.
 - Custom shortcuts persist across restarts.
 
-Steps and the latest pulse value are read from system settings published by the watch's built-in apps (`Settings.Secure`: `watchStep` and `watcherLastHart`). This is Lokmat-firmware-specific and may not work on other devices or firmware. The vendor app `com.hebs.mywatch3` is left unchanged.
+Steps are counted from the system step-counter sensor, saved as a daily total, and reset when the local date changes. The latest pulse value is read from `Settings.Secure` (`watcherLastHart`). These sources are Lokmat-firmware-specific and may not work on other devices or firmware. The vendor app `com.hebs.mywatch3` is left unchanged.
 
 ### Build
 
